@@ -1,0 +1,321 @@
+// app/ascii_cryptography.c — ASCII-Алиса и Боб: DH + ElGamal анимация (X11)
+#define _POSIX_C_SOURCE 199309L
+#include <X11/Xlib.h>
+#include <X11/Xutil.h>
+#include <X11/keysym.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <time.h>
+#include <inttypes.h>
+#include "elgamal.h"
+#include "adapter.h"
+
+#define TARGET_FPS 30
+
+typedef struct {
+    Display *dpy;
+    int screen;
+    Window win;
+    GC gc;
+    XFontStruct *font;
+    unsigned int win_w, win_h;
+    unsigned int cell_w, cell_h;
+    Pixmap backbuf;
+} App;
+
+static void nsleep_ms(long ms) {
+    struct timespec ts;
+    ts.tv_sec  = ms / 1000;
+    ts.tv_nsec = (ms % 1000) * 1000000L;
+    nanosleep(&ts, NULL);
+}
+
+static void recreate_backbuffer(App *a) {
+    if (a->backbuf) XFreePixmap(a->dpy, a->backbuf);
+    a->backbuf = XCreatePixmap(a->dpy, a->win, a->win_w, a->win_h,
+                               DefaultDepth(a->dpy, a->screen));
+}
+
+static const char *SPR_ALICE[] = { "  O  ", " /|> ", " / \\ " };
+static const int SPR_ALICE_W=5, SPR_ALICE_H=3;
+static const char *SPR_BOB[]   = { "  O  ", " <|\\ ", " / \\ " };
+static const int SPR_BOB_W=5,   SPR_BOB_H=3;
+static const char *SPR_KEY[]   = { "<=o=>" };
+static const int SPR_KEY_W=5,   SPR_KEY_H=1;
+
+static void clear_lines(char **lines, int rows, int cols, char ch){
+    for (int r=0; r<rows; ++r){ memset(lines[r], ch, cols); lines[r][cols]='\0'; }
+}
+static void draw_border(char **lines, int rows, int cols, char ch){
+    if (rows<1 || cols<1) return;
+    for (int c=0;c<cols;++c){ lines[0][c]=ch; if (rows>1) lines[rows-1][c]=ch; }
+    for (int r=0;r<rows;++r){ lines[r][0]=ch; if (cols>1) lines[r][cols-1]=ch; }
+}
+static void blit_sprite(char **lines, int rows, int cols, int dx, int dy,
+                        const char **spr, int sw, int sh){
+    if (dx>=cols || dy>=rows || dx+sw<=0 || dy+sh<=0) return;
+    for (int y=0;y<sh;++y){ int ry=dy+y; if (ry<0||ry>=rows) continue;
+        for (int x=0;x<sw;++x){ int rx=dx+x; if (rx<0||rx>=cols) continue;
+            char ch=spr[y][x]; if (ch!=' ') lines[ry][rx]=ch; } }
+}
+static void blit_text(char **lines, int rows, int cols, int x, int y, const char *s){
+    if ((unsigned)y >= (unsigned)rows) return;
+    int i=0; if (x<0){ i=-x; x=0; }
+    for (; s[i] && x<cols; ++i, ++x) lines[y][x]=s[i];
+}
+
+typedef struct {
+    uint64_t p,g;
+    uint64_t xA,yA,xB,yB,sA,sB;
+    ElGamalKeypair eg;
+    uint8_t m_demo;
+    uint64_t a_demo,b_demo;
+    int file_encrypted;
+    char*  file_content;
+    uint64_t* file_cipher_pairs;
+    size_t file_cipher_len;
+} Demo;
+
+static void demo_init(Demo* d){
+    memset(d, 0, sizeof(*d));
+    ElGamalKeypair tmp; elgamal_generate(16, &tmp);
+    d->file_encrypted = 0;
+    d->file_content = NULL;
+    d->file_cipher_pairs = NULL;
+    d->file_cipher_len = 0;
+    d->p = tmp.p; d->g = tmp.g;
+    d->xA = (2 + (tmp.x % (d->p-3))); d->yA = mod_pow_u64(d->g, d->xA, d->p);
+    d->xB = (5 + (tmp.y % (d->p-7))); if (d->xB >= d->p-1) d->xB = d->p-2;
+    d->yB = mod_pow_u64(d->g, d->xB, d->p);
+    d->sA = mod_pow_u64(d->yB, d->xA, d->p);
+    d->sB = mod_pow_u64(d->yA, d->xB, d->p);
+    d->eg.p = d->p; d->eg.g = d->g;
+    d->eg.x = (11 + (tmp.x % (d->p-13))); if (d->eg.x >= d->p-1) d->eg.x = d->p-2;
+    d->eg.y = mod_pow_u64(d->eg.g, d->eg.x, d->eg.p);
+    d->m_demo = 'A';
+    elgamal_encrypt_byte(d->m_demo, &d->eg, &d->a_demo, &d->b_demo);
+    // adapter_set_keys(d->eg.p, d->eg.g, d->eg.y, d->eg.x);
+}
+
+static void fill_ascii(char **lines, int rows, int cols, int t, Demo* d){
+    clear_lines(lines, rows, cols, ' ');
+    draw_border(lines, rows, cols, '#');
+    if (rows<6 || cols<40){ blit_text(lines, rows, cols, 1,1, "Resize bigger, please."); return; }
+    int mid_y=rows/2 - SPR_ALICE_H/2;
+    int alice_x=2,             alice_y=mid_y;
+    int bob_x=cols-SPR_BOB_W-2, bob_y=mid_y;
+    blit_sprite(lines, rows, cols, alice_x, alice_y, SPR_ALICE, SPR_ALICE_W, SPR_ALICE_H);
+    blit_sprite(lines, rows, cols, bob_x, bob_y, SPR_BOB, SPR_BOB_W, SPR_BOB_H);
+    blit_text(lines, rows, cols, 2,1, "ASCII DH + ElGamal demo   [R] reroll  [Q/ESC] quit [E] encrypt file");
+
+    const int PH_DUR=150; int phase=(t/PH_DUR)%6;
+    char buf[256];
+    int alice_hand_x=alice_x+3, alice_hand_y=alice_y+1;
+    int bob_hand_x=bob_x+1,     bob_hand_y=bob_y+1;
+    (void)bob_hand_y;
+
+    snprintf(buf, sizeof(buf), "p=%" PRIu64 ", g=%" PRIu64, d->p, d->g);
+    blit_text(lines, rows, cols, 2, rows-2, buf);
+
+    if (phase==0){
+        blit_text(lines, rows, cols, 2,3, "Phase 0: publish p, g");
+        blit_text(lines, rows, cols, 2,4, "Alice picks xA, Bob picks xB");
+    } else if (phase==1){
+        blit_text(lines, rows, cols, 2,3, "Phase 1: Alice -> Bob : yA = g^xA mod p");
+        snprintf(buf, sizeof(buf), "yA=%" PRIu64, d->yA); blit_text(lines, rows, cols, 2,4, buf);
+        float t01=(float)(t%PH_DUR)/(float)PH_DUR;
+        int key_x=(int)((1.0f-t01)*alice_hand_x + t01*bob_hand_x + 0.5f) - SPR_KEY_W/2;
+        blit_sprite(lines, rows, cols, key_x, alice_hand_y, SPR_KEY, SPR_KEY_W, SPR_KEY_H);
+    } else if (phase==2){
+        blit_text(lines, rows, cols, 2,3, "Phase 2: Bob -> Alice : yB = g^xB mod p");
+        snprintf(buf, sizeof(buf), "yB=%" PRIu64, d->yB); blit_text(lines, rows, cols, 2,4, buf);
+        float t01=(float)(t%PH_DUR)/(float)PH_DUR;
+        int key_x=(int)((1.0f-t01)*bob_hand_x + t01*alice_hand_x + 0.5f) - SPR_KEY_W/2;
+        blit_sprite(lines, rows, cols, key_x, bob_hand_y, SPR_KEY, SPR_KEY_W, SPR_KEY_H);
+    } else if (phase==3){
+        blit_text(lines, rows, cols, 2,3, "Phase 3: derive shared secret s");
+        snprintf(buf, sizeof(buf), "sA = yB^xA mod p = %" PRIu64, d->sA); blit_text(lines, rows, cols, 2,4, buf);
+        snprintf(buf, sizeof(buf), "sB = yA^xB mod p = %" PRIu64, d->sB); blit_text(lines, rows, cols, 2,5, buf);
+        blit_text(lines, rows, cols, 2,6, (d->sA==d->sB) ? "OK: sA == sB" : "!!! mismatch");
+    } else if (phase==4) {
+        blit_text(lines, rows, cols, 2,3, "Phase 4: ElGamal encrypt 1 byte (m='A')");
+        snprintf(buf, sizeof(buf), "Public (p,g,y)=(%" PRIu64 ",%" PRIu64 ",%" PRIu64 "), x=%" PRIu64,
+                 d->eg.p, d->eg.g, d->eg.y, d->eg.x); blit_text(lines, rows, cols, 2,4, buf);
+        snprintf(buf, sizeof(buf), "Cipher (a,b)=(%" PRIu64 ",%" PRIu64 ")", d->a_demo, d->b_demo);
+        blit_text(lines, rows, cols, 2,5, buf);
+        float t01=(float)(t%PH_DUR)/(float)PH_DUR;
+        int left_to_right=((t/PH_DUR)%2)==0;
+        int sx= left_to_right ? alice_hand_x : bob_hand_x;
+        int tx=!left_to_right ? alice_hand_x : bob_hand_x;
+        int key_x=(int)((1.0f-t01)*sx + t01*tx + 0.5f) - SPR_KEY_W/2;
+        int key_y= left_to_right ? alice_hand_y : bob_hand_y;
+        blit_sprite(lines, rows, cols, key_x, key_y, SPR_KEY, SPR_KEY_W, SPR_KEY_H);
+        int ty=key_y-1; if (ty<1) ty=key_y+1;
+        char mini[128]; snprintf(mini, sizeof(mini), "a=%" PRIu64, d->a_demo);
+        blit_text(lines, rows, cols, key_x - (int)strlen(mini)/2, ty, mini);
+    } else if (phase==5) {
+        blit_text(lines, rows, cols, 2,3, "Phase 5: File encryption - data/ascii.txt");
+        if (!d->file_encrypted){ 
+            blit_text(lines, rows, cols, 2, 5, "Press [E] to encrypt ascii.txt");
+        } else { 
+            blit_text(lines, rows, cols, 2, 5, "File encrypted successfully!");
+            blit_text(lines, rows, cols, 2, 6, "First encrypted pair:");
+            char buf[128];
+            snprintf(buf, sizeof(buf), "a=%" PRIu64 " b=%" PRIu64, d->file_cipher_pairs[0], d->file_cipher_pairs[1]);
+            blit_text(lines,rows,cols, 2, 7, buf);
+        }
+    }
+}
+
+static void render(App *a, char **lines, int rows, int cols){
+    (void)cols;
+    XSetForeground(a->dpy, a->gc, BlackPixel(a->dpy, a->screen));
+    XFillRectangle(a->dpy, a->backbuf, a->gc, 0,0,a->win_w,a->win_h);
+    XSetForeground(a->dpy, a->gc, WhitePixel(a->dpy, a->screen));
+    int ascent=a->font->ascent;
+    for (int r=0;r<rows;++r){
+        int x=0, y=r*a->cell_h + ascent;
+	XDrawImageString(a->dpy, a->backbuf, a->gc, x, y, lines[r], (int)strlen(lines[r]));
+    }
+    XCopyArea(a->dpy, a->backbuf, a->win, a->gc, 0,0,a->win_w,a->win_h, 0,0);
+    XFlush(a->dpy);
+}
+
+typedef struct {
+	char *buf; //содержимое data/ascii.txt
+	size_t len, cap;
+	FILE  *flog;	//лог пар 
+	uint64_t last_a, last_b; //рисовка на экране
+} InputLive;
+
+int main(void)
+{
+    InputLive in ={0};
+    if (!adapter_load_keys("keys.txt")){
+    	adapter_generate_keys(32);
+	adapter_save_keys("keys.txt");
+    }
+    in.cap=1024;
+    in.buf=(char*)malloc(in.cap);
+    in.len=0;
+    in.buf[0]='\0';
+    in.flog=fopen("cipher_text_gui.txt", "w");
+	
+    App a={0};
+    a.dpy = XOpenDisplay(NULL);
+    if (!a.dpy){ fprintf(stderr,"Cannot open display\n"); return 1; }
+    a.screen = DefaultScreen(a.dpy);
+    a.win_w=900; a.win_h=600;
+    a.win = XCreateSimpleWindow(a.dpy, RootWindow(a.dpy, a.screen), 100,100, a.win_w,a.win_h, 1,
+                                BlackPixel(a.dpy,a.screen), BlackPixel(a.dpy,a.screen));
+    XSelectInput(a.dpy, a.win, ExposureMask|KeyPressMask|StructureNotifyMask);
+    Atom wm_delete = XInternAtom(a.dpy, "WM_DELETE_WINDOW", False);
+    XSetWMProtocols(a.dpy, a.win, &wm_delete, 1);
+    XMapWindow(a.dpy, a.win);
+
+    a.font = XLoadQueryFont(a.dpy, "9x15");
+    if (!a.font) a.font = XLoadQueryFont(a.dpy, "fixed");
+    if (!a.font){ fprintf(stderr,"Failed to load monospace font\n"); return 1; }
+    a.gc = XCreateGC(a.dpy, a.win, 0, NULL);
+    XSetFont(a.dpy, a.gc, a.font->fid);
+    a.cell_w = (unsigned int)a.font->max_bounds.width;
+    a.cell_h = (unsigned int)(a.font->ascent + a.font->descent);
+
+    int cols = a.win_w / a.cell_w; if (cols<1) cols=1;
+    int rows = a.win_h / a.cell_h; if (rows<1) rows=1;
+    char **lines = (char**)malloc(rows * sizeof(char*));
+    for (int r=0;r<rows;++r){ lines[r]=(char*)malloc(cols+1); memset(lines[r],' ',cols); lines[r][cols]='\0'; }
+    recreate_backbuffer(&a);
+
+    Demo demo; demo_init(&demo);
+
+    int running=1, t=0; const long frame_ms=1000/TARGET_FPS;
+    while (running){
+        while (XPending(a.dpy)){
+            XEvent e; XNextEvent(a.dpy, &e);
+            switch (e.type){
+                case ConfigureNotify: {
+                    XConfigureEvent *ce=(XConfigureEvent*)&e;
+                    if ((unsigned)ce->width!=a.win_w || (unsigned)ce->height!=a.win_h){
+                        a.win_w=ce->width; a.win_h=ce->height;
+                        int new_cols=a.win_w/a.cell_w; if (new_cols<1) new_cols=1;
+                        int new_rows=a.win_h/a.cell_h; if (new_rows<1) new_rows=1;
+                        for (int r=0;r<rows;++r) free(lines[r]);
+                        free(lines);
+                        rows=new_rows; cols=new_cols;
+                        lines=(char**)malloc(rows*sizeof(char*));
+                        for (int r=0;r<rows;++r){ lines[r]=(char*)malloc(cols+1); memset(lines[r],' ',cols); lines[r][cols]='\0'; }
+                        recreate_backbuffer(&a);
+                    }
+                } break;
+                case KeyPress: {
+                    KeySym sym; char sbuf[8]={0};
+                    int n = XLookupString(&e.xkey, sbuf, sizeof(sbuf)-1, &sym, NULL);
+                    if (sym==XK_Escape || sym==XK_q ||  sym==XK_Q) running=0;
+                    if (sym==XK_r || sym==XK_R){ 
+			    adapter_generate_keys(32);
+			    adapter_save_keys("keys.txt");
+			    demo_init(&demo);
+			    break;
+		    }
+                    if (sym==XK_e || sym==XK_E){ 
+                        adapter_encrypt_file("data/ascii.txt", "cipher_text_gui.txt");
+                        demo.file_encrypted = 1;
+                        //загружаем первый зашифрованный блок для отображения
+                        FILE* f = fopen("cipher_text_gui.txt", "r");
+                        if (f) {
+                            if (demo.file_cipher_pairs) free(demo.file_cipher_pairs);
+                            demo.file_cipher_pairs = malloc(2 * sizeof(uint64_t));
+                            if (fscanf(f, "%" SCNu64 " %" SCNu64, &demo.file_cipher_pairs[0], &demo.file_cipher_pairs[1]) == 2) {
+                                demo.file_cipher_len = 2;
+                            }
+                            fclose(f);
+                        }
+                    }
+		    if (sym==XK_Return || sym==XK_KP_Enter){
+		    	if ( in.len < in.cap-1 ) { in.buf[in.len++]='\n'; in.buf[in.len]='\0';}
+			break;
+		    }
+		    if (sym==XK_BackSpace){
+		    if (in.len>0){ in.buf[--in.len]='\0';}
+		    }
+		    if (n>0 && sbuf[0] >= 0x20 && sbuf[0]<=0x7E){
+		    	if (in.len<in.cap-1){
+				char ch=sbuf[0];
+				in.buf[in.len++]=ch;
+				in.buf[in.len]='\0';
+
+				uint64_t pairs[2]; size_t plen=2;
+				char s1[2]={ ch, '\0'};
+				if (adapter_encrypt_string(s1,pairs,&plen)){
+					in.last_a=pairs[0];
+					in.last_b=pairs[1];
+					if (in.flog) fprintf(in.flog, "%" PRIu64 " %" PRIu64 "\n", in.last_a, in.last_b);
+				}
+			}
+		    }
+                } break;
+                case ClientMessage:
+                    if ((Atom)e.xclient.data.l[0]==wm_delete) running=0;
+                    break;
+                default: break;
+            }
+        }
+        fill_ascii(lines, rows, cols, t, &demo);
+        render(&a, lines, rows, cols);
+        t++; nsleep_ms(frame_ms);
+    }
+
+    if (demo.file_cipher_pairs) free(demo.file_cipher_pairs);
+    if (in.flog) fclose(in.flog);
+    free(in.buf);
+    if (lines){ for (int r=0;r<rows;++r) free(lines[r]); free(lines); }
+    if (a.backbuf) XFreePixmap(a.dpy, a.backbuf);
+    XFreeGC(a.dpy, a.gc);
+    XUnloadFont(a.dpy, a.font->fid);
+    XDestroyWindow(a.dpy, a.win);
+    XCloseDisplay(a.dpy);
+    return 0;
+}
